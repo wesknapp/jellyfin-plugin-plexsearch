@@ -221,14 +221,16 @@
             if (seq !== requestSeq) return;
             if (!data.configured) { removeSection(); return; }
             renderResults(data);
-        }).catch(function () {
+        }).catch(function (err) {
             if (seq !== requestSeq) return;
-            // The server already retries once; one more try from here covers a slow phone connection.
+            // Say what failed: only a 5xx from the plugin is about Plex.
+            if (err && err.status === 401) { renderMessage('', 'Sign in to Jellyfin again to search Plex.'); return; }
+            // The server already reconnects and retries; one more try from here covers a slow phone connection.
             if (!isRetry) {
                 setTimeout(function () { if (seq === requestSeq) runSearch(query, true); }, 1000);
                 return;
             }
-            renderMessage('', 'Plex unavailable right now.');
+            renderMessage('', err && err.status ? 'Couldn\'t reach the Plex server.' : 'Couldn\'t reach Jellyfin.');
             var section = document.getElementById(SECTION_ID);
             var msg = section && section.querySelector('.ps-msg');
             if (msg) {

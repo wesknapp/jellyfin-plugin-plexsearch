@@ -206,7 +206,7 @@ public class PlexSearchController : ControllerBase
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
         {
-            _logger.LogInformation("Plex search failed: {Message}", ex.Message);
+            _logger.LogInformation("Plex search failed: {Message} ({Cause})", ex.Message, ex.GetBaseException().Message);
             return StatusCode(StatusCodes.Status502BadGateway, "Plex unavailable");
         }
     }

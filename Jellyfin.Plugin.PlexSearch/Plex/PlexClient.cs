@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using Jellyfin.Plugin.PlexSearch.Configuration;
@@ -33,6 +34,10 @@ public class PlexClient
     private const string Product = "Jellyfin Plex Search";
     private const string PlexTv = "https://plex.tv";
     private const string PlexClients = "https://clients.plex.tv";
+
+    // Static because a PlexClient is created for every request.
+    private static readonly SemaphoreSlim ReconnectLock = new(1, 1);
+    private static DateTime _nextReconnect = DateTime.MinValue;
 
     private readonly IHttpClientFactory _httpClientFactory;
 
@@ -88,32 +93,84 @@ public class PlexClient
     }
 
     /// <summary>
-    /// GET with one retry. Connections to a Plex server now and then stall or fail the TLS handshake
-    /// (a pooled connection the server already closed, a blip on the way); a fresh attempt nearly always works.
+    /// GET from the selected Plex server. If it fails, looks up the server's current addresses, switches to one
+    /// that works, and tries once more with a longer timeout. Relay addresses in particular change over time,
+    /// so a saved address can stop existing while the server itself is fine.
     /// </summary>
-    private async Task<JsonDocument> SendWithRetryAsync(string url, string? token, CancellationToken ct)
+    private async Task<JsonDocument> GetFromServerAsync(string path, CancellationToken ct)
     {
-        const int Attempts = 2;
-        for (var attempt = 1; ; attempt++)
+        var uri = Config.ServerUri;
+        try
         {
-            try
-            {
-                using var request = NewRequest(HttpMethod.Get, url, token);
-                return await SendJsonAsync(request, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (attempt < Attempts && !ct.IsCancellationRequested && IsTransient(ex))
-            {
-                await Task.Delay(300, ct).ConfigureAwait(false);
-            }
+            using var request = NewRequest(HttpMethod.Get, uri + path, Config.ServerAccessToken);
+            return await SendJsonAsync(request, ct).ConfigureAwait(false);
         }
+        catch (Exception ex) when (!ct.IsCancellationRequested && MayBeStaleConnection(ex))
+        {
+            await ReconnectAsync(uri, ct).ConfigureAwait(false);
+        }
+
+        using var retry = NewRequest(HttpMethod.Get, Config.ServerUri + path, Config.ServerAccessToken);
+        return await SendJsonAsync(retry, ct, Math.Max(10, Config.TimeoutSeconds)).ConfigureAwait(false);
     }
 
-    private static bool IsTransient(Exception ex) => ex switch
+    private static bool MayBeStaleConnection(Exception ex) => ex switch
     {
         TaskCanceledException => true, // HttpClient timeout
-        HttpRequestException h => h.StatusCode is null || (int)h.StatusCode >= 500,
+        HttpRequestException h => h.StatusCode is null or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+            || (int)h.StatusCode >= 500,
         _ => false
     };
+
+    /// <summary>Replaces a failed server address with one that works now. Keeps the chosen server and libraries.</summary>
+    private async Task ReconnectAsync(string failedUri, CancellationToken ct)
+    {
+        // Searches can fail together; only one of them needs to look for a new address.
+        await ReconnectLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var machineId = Config.ServerMachineId;
+            if (Config.ServerUri != failedUri || string.IsNullOrEmpty(machineId) || DateTime.UtcNow < _nextReconnect)
+            {
+                return;
+            }
+
+            // If nothing works, don't ask plex.tv again on every key press.
+            _nextReconnect = DateTime.UtcNow.AddSeconds(10);
+
+            var servers = await GetServerResourcesAsync(ct).ConfigureAwait(false);
+            var server = servers.FirstOrDefault(s => Str(s, "clientIdentifier") == machineId);
+            if (server.ValueKind == JsonValueKind.Undefined)
+            {
+                return;
+            }
+
+            var token = ServerToken(server);
+            var uri = await FindConnectionAsync(server, token, ct).ConfigureAwait(false);
+            var config = Config;
+            if (uri == null || config.ServerMachineId != machineId)
+            {
+                return;
+            }
+
+            _nextReconnect = DateTime.MinValue;
+            if (config.ServerUri != uri || config.ServerAccessToken != token)
+            {
+                config.ServerUri = uri;
+                config.ServerAccessToken = token;
+                Plugin.Instance!.SaveConfiguration();
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested
+            && ex is HttpRequestException or OperationCanceledException or JsonException)
+        {
+            // plex.tv didn't answer; the caller still retries the address it has.
+        }
+        finally
+        {
+            ReconnectLock.Release();
+        }
+    }
 
     // ---------- Sign-in (PIN flow) ----------
 
@@ -218,13 +275,40 @@ public class PlexClient
             return "Server not found on your Plex account.";
         }
 
-        var accessToken = Str(server, "accessToken");
-        if (string.IsNullOrEmpty(accessToken))
+        var accessToken = ServerToken(server);
+        var uri = await FindConnectionAsync(server, accessToken, ct).ConfigureAwait(false);
+        if (uri == null)
         {
-            accessToken = Config.PlexAccountToken;
+            return "Couldn't reach that Plex server on any of its addresses.";
         }
 
-        // Try direct remote connections first, then local, then Plex relay (slow, bandwidth-capped).
+        var config = Config;
+        if (config.ServerMachineId != machineId)
+        {
+            config.LibrarySectionIds = Array.Empty<string>();
+        }
+
+        config.ServerMachineId = machineId;
+        config.ServerName = Str(server, "name");
+        config.ServerUri = uri;
+        config.ServerAccessToken = accessToken;
+        Plugin.Instance!.SaveConfiguration();
+        return null;
+    }
+
+    private static string ServerToken(JsonElement server)
+    {
+        var token = Str(server, "accessToken");
+        return string.IsNullOrEmpty(token) ? Config.PlexAccountToken : token;
+    }
+
+    /// <summary>
+    /// Tests all of a server's addresses at once and returns the best one that answers, or null.
+    /// A shared server can list a dozen local addresses that never answer from here, so testing in turn takes minutes.
+    /// </summary>
+    private async Task<string?> FindConnectionAsync(JsonElement server, string accessToken, CancellationToken ct)
+    {
+        // Prefer direct remote connections first, then local, then Plex relay (slow, bandwidth-capped).
         var connections = new List<(string Uri, int Rank)>();
         if (server.TryGetProperty("connections", out var conns) && conns.ValueKind == JsonValueKind.Array)
         {
@@ -242,22 +326,38 @@ public class PlexClient
             }
         }
 
-        foreach (var (uri, _) in connections.OrderBy(c => c.Rank))
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var probes = connections.Select(async c =>
+            (c.Uri, c.Rank, Works: await TestConnectionAsync(c.Uri, accessToken, stop.Token).ConfigureAwait(false))).ToList();
+        string? best = null;
+        var bestRank = int.MaxValue;
+        Task? grace = null;
+        while (probes.Count > 0 && bestRank > 0)
         {
-            if (await TestConnectionAsync(uri, accessToken, ct).ConfigureAwait(false))
+            var next = Task.WhenAny(probes);
+            if (grace != null && await Task.WhenAny(next, grace).ConfigureAwait(false) == grace)
             {
-                var config = Config;
-                config.ServerMachineId = machineId;
-                config.ServerName = Str(server, "name");
-                config.ServerUri = uri;
-                config.ServerAccessToken = accessToken;
-                config.LibrarySectionIds = Array.Empty<string>();
-                Plugin.Instance!.SaveConfiguration();
-                return null;
+                break;
+            }
+
+            var probe = await next.ConfigureAwait(false);
+            probes.Remove(probe);
+            var (uri, rank, works) = await probe.ConfigureAwait(false);
+            if (works && rank < bestRank)
+            {
+                best = uri;
+                bestRank = rank;
+
+                // Something works; give better addresses a moment to answer too.
+                grace ??= Task.Delay(1000, ct);
             }
         }
 
-        return "Couldn't reach that Plex server on any of its addresses.";
+        // End the remaining tests before their cancellation source goes away.
+        await stop.CancelAsync().ConfigureAwait(false);
+        await Task.WhenAll(probes).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return best;
     }
 
     private async Task<bool> TestConnectionAsync(string uri, string token, CancellationToken ct)
@@ -265,10 +365,10 @@ public class PlexClient
         try
         {
             using var request = NewRequest(HttpMethod.Get, uri + "/identity", token);
-            using var doc = await SendJsonAsync(request, ct, 5).ConfigureAwait(false);
+            using var doc = await SendJsonAsync(request, ct, 8).ConfigureAwait(false);
             return true;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or IOException)
         {
             return false;
         }
@@ -276,9 +376,7 @@ public class PlexClient
 
     public async Task<List<PlexLibraryInfo>> ListLibrariesAsync(CancellationToken ct)
     {
-        var config = Config;
-        using var request = NewRequest(HttpMethod.Get, config.ServerUri + "/library/sections", config.ServerAccessToken);
-        using var doc = await SendJsonAsync(request, ct).ConfigureAwait(false);
+        using var doc = await GetFromServerAsync("/library/sections", ct).ConfigureAwait(false);
         var list = new List<PlexLibraryInfo>();
         if (doc.RootElement.TryGetProperty("MediaContainer", out var mc)
             && mc.TryGetProperty("Directory", out var dirs)
@@ -303,8 +401,8 @@ public class PlexClient
     {
         var config = Config;
         var max = Math.Clamp(config.MaxResults, 1, 50);
-        var url = config.ServerUri + "/hubs/search?query=" + Uri.EscapeDataString(query) + "&limit=" + (max * 2);
-        using var doc = await SendWithRetryAsync(url, config.ServerAccessToken, ct).ConfigureAwait(false);
+        var path = "/hubs/search?query=" + Uri.EscapeDataString(query) + "&limit=" + (max * 2);
+        using var doc = await GetFromServerAsync(path, ct).ConfigureAwait(false);
 
         var allowed = new HashSet<string>(config.LibrarySectionIds ?? Array.Empty<string>());
         var results = new List<PlexSearchResult>();
